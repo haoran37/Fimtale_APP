@@ -681,8 +681,6 @@ public class ReaderActivity extends AppCompatActivity {
 
         CacheManager.getInstance(this).getChapter(topicId, cached -> {
             if (cached != null) {
-                applyCachedChapter(cached, scrollToEnd);
-                // Load menu from cache
                 CacheManager.getInstance(this).getChapterMenu(cached.rootTopicId, menu -> {
                     if (menu != null && menu.size() > 1) {
                         chapterList = menu;
@@ -693,7 +691,14 @@ public class ReaderActivity extends AppCompatActivity {
                         if (chapterListAdapter != null) {
                             chapterListAdapter.updateData(filteredChapterList);
                         }
+                    } else {
+                        chapterList = new ArrayList<>();
+                        filteredChapterList.clear();
+                        if (chapterListAdapter != null) {
+                            chapterListAdapter.updateData(filteredChapterList);
+                        }
                     }
+                    applyCachedChapter(cached, scrollToEnd);
                     preloadNextChapter();
                 });
             } else {
