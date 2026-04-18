@@ -13,7 +13,6 @@ import android.text.Html;
 import android.text.Layout;
 import android.text.StaticLayout;
 import android.text.TextPaint;
-import android.util.SparseIntArray;
 import android.util.TypedValue;
 import android.view.GestureDetector;
 import android.view.LayoutInflater;
@@ -147,8 +146,7 @@ public class ReaderActivity extends AppCompatActivity {
     private List<Integer> chapterVerticalIndices = new ArrayList<>();
     private List<Integer> pageStartOffsets = new ArrayList<>();
     private List<Integer> paragraphStartOffsets = new ArrayList<>();
-    private SparseIntArray verticalEstimatedHeights = new SparseIntArray();
-    private SparseIntArray verticalMeasuredHeights = new SparseIntArray();
+    private VerticalReadingProgressCalculator verticalProgressCalculator;
     private ReaderAdapter adapter;
     private ReaderAdapter recyclerAdapter;
     private int currentTopicId;
@@ -208,35 +206,15 @@ public class ReaderActivity extends AppCompatActivity {
         int type;
         String content;
         int chapterId;
-        boolean countsTowardVerticalProgress;
-        long verticalProgressUnits;
         
         ReaderPage(int type, String content, int chapterId) {
-            this(type, content, chapterId, true, computeDefaultVerticalProgressUnits(type, content, true));
+            this(type, content, chapterId, true);
         }
 
         ReaderPage(int type, String content, int chapterId, boolean countsTowardVerticalProgress) {
-            this(type, content, chapterId, countsTowardVerticalProgress,
-                    computeDefaultVerticalProgressUnits(type, content, countsTowardVerticalProgress));
-        }
-
-        ReaderPage(int type, String content, int chapterId, boolean countsTowardVerticalProgress, long verticalProgressUnits) {
             this.type = type;
             this.content = content;
             this.chapterId = chapterId;
-            this.countsTowardVerticalProgress = countsTowardVerticalProgress;
-            this.verticalProgressUnits = countsTowardVerticalProgress ? Math.max(1L, verticalProgressUnits) : 0L;
-        }
-
-        private static long computeDefaultVerticalProgressUnits(int type, String content, boolean countsTowardVerticalProgress) {
-            if (!countsTowardVerticalProgress) return 0L;
-            if (type == TYPE_TEXT) {
-                return Math.max(1L, content != null ? content.trim().length() : 1L);
-            }
-            if (type == TYPE_IMAGE) {
-                return 600L;
-            }
-            return 1L;
         }
     }
 
@@ -259,6 +237,7 @@ public class ReaderActivity extends AppCompatActivity {
 
         viewPager = findViewById(R.id.viewPager);
         recyclerView = findViewById(R.id.recyclerView);
+        verticalProgressCalculator = new VerticalReadingProgressCalculator(this, recyclerView);
         menuOverlay = findViewById(R.id.menuOverlay);
         dimLayer = findViewById(R.id.dimLayer);
         topToolbar = findViewById(R.id.topToolbar);
@@ -384,6 +363,7 @@ public class ReaderActivity extends AppCompatActivity {
         prefs = PreferenceManager.getDefaultSharedPreferences(this);
         currentFontSize = prefs.getFloat("reader_font_size", 20f);
         boolean isVertical = prefs.getBoolean("reader_is_vertical", false);
+        verticalProgressCalculator.setTextConfig(currentFontSize, UserPreferences.getLineSpacing(this));
 
         recyclerView.setLayoutManager(new LinearLayoutManager(this));
         recyclerAdapter = new ReaderAdapter(verticalPages, true);
@@ -407,7 +387,7 @@ public class ReaderActivity extends AppCompatActivity {
                 LinearLayoutManager layoutManager = (LinearLayoutManager) recyclerView.getLayoutManager();
                 if (layoutManager == null || verticalPages.isEmpty()) return;
 
-                updateVerticalReadingProgress(calculateVerticalReadingProgress(layoutManager));
+                updateVerticalReadingProgress(verticalProgressCalculator.calculate(layoutManager, currentProgress));
             }
         });
 
@@ -1026,6 +1006,7 @@ public class ReaderActivity extends AppCompatActivity {
 
     private void refreshReaderContentKeepingProgress() {
         double progressToRestore = currentProgress;
+        verticalProgressCalculator.setTextConfig(currentFontSize, UserPreferences.getLineSpacing(this));
         calculatePages();
 
         if (recyclerView.getVisibility() == View.VISIBLE) {
@@ -1043,291 +1024,30 @@ public class ReaderActivity extends AppCompatActivity {
     private void addVerticalPage(int type, String content, int chapterId, boolean countsTowardVerticalProgress) {
         ReaderPage page = new ReaderPage(type, content, chapterId, countsTowardVerticalProgress);
         verticalPages.add(page);
-        int position = verticalPages.size() - 1;
-        verticalEstimatedHeights.put(position, estimateVerticalItemHeight(page));
-    }
-
-    private boolean isVerticalProgressablePosition(int position) {
-        return position >= 0
-                && position < verticalPages.size()
-                && verticalPages.get(position).countsTowardVerticalProgress;
-    }
-
-    private int estimateVerticalItemHeight(ReaderPage page) {
-        switch (page.type) {
-            case ReaderPage.TYPE_TEXT:
-                return estimateVerticalTextHeight(page.content);
-            case ReaderPage.TYPE_IMAGE:
-                return estimateVerticalImageHeight();
-            case ReaderPage.TYPE_COMMENT:
-                return dpToPx(360);
-            case ReaderPage.TYPE_LOADING:
-            case ReaderPage.TYPE_NEXT_CHAPTER_TRIGGER:
-            case ReaderPage.TYPE_PREV_CHAPTER_TRIGGER:
-                return dpToPx(60);
-            default:
-                return dpToPx(80);
+        VerticalReadingProgressCalculator.PageKind pageKind;
+        if (type == ReaderPage.TYPE_TEXT) {
+            pageKind = VerticalReadingProgressCalculator.PageKind.TEXT;
+        } else if (type == ReaderPage.TYPE_IMAGE) {
+            pageKind = VerticalReadingProgressCalculator.PageKind.IMAGE;
+        } else if (type == ReaderPage.TYPE_COMMENT) {
+            pageKind = VerticalReadingProgressCalculator.PageKind.COMMENT;
+        } else {
+            pageKind = VerticalReadingProgressCalculator.PageKind.CONTROL;
         }
-    }
-
-    private int estimateVerticalTextHeight(String content) {
-        int contentWidth = getVerticalTextContentWidth();
-        if (contentWidth <= 0) {
-            return dpToPx(120);
-        }
-
-        TextPaint paint = new TextPaint();
-        paint.setTextSize(currentFontSize * getResources().getDisplayMetrics().scaledDensity);
-        paint.setAntiAlias(true);
-
-        String safeContent = content != null ? content : "";
-        StaticLayout layout = StaticLayout.Builder.obtain(safeContent, 0, safeContent.length(), paint, contentWidth)
-                .setAlignment(Layout.Alignment.ALIGN_NORMAL)
-                .setLineSpacing(0f, UserPreferences.getLineSpacing(this))
-                .setIncludePad(false)
-                .build();
-
-        int bottomPadding = (int) (16 * UserPreferences.getLineSpacing(this) * getResources().getDisplayMetrics().density);
-        return Math.max(1, layout.getHeight() + bottomPadding);
-    }
-
-    private int estimateVerticalImageHeight() {
-        int imageWidth = getVerticalImageContentWidth();
-        if (imageWidth <= 0) {
-            imageWidth = getResources().getDisplayMetrics().widthPixels - dpToPx(32);
-        }
-        return Math.max(dpToPx(180), (int) (imageWidth * 0.75f) + dpToPx(32));
-    }
-
-    private int getVerticalTextContentWidth() {
-        int recyclerWidth = recyclerView.getWidth();
-        if (recyclerWidth <= 0) {
-            recyclerWidth = getResources().getDisplayMetrics().widthPixels;
-        }
-        int width = recyclerWidth - recyclerView.getPaddingLeft() - recyclerView.getPaddingRight() - dpToPx(48);
-        return Math.max(1, width);
-    }
-
-    private int getVerticalImageContentWidth() {
-        int recyclerWidth = recyclerView.getWidth();
-        if (recyclerWidth <= 0) {
-            recyclerWidth = getResources().getDisplayMetrics().widthPixels;
-        }
-        int width = recyclerWidth - recyclerView.getPaddingLeft() - recyclerView.getPaddingRight() - dpToPx(32);
-        return Math.max(1, width);
-    }
-
-    private int dpToPx(int dp) {
-        return (int) (dp * getResources().getDisplayMetrics().density);
-    }
-
-    private int getVerticalProgressEdgeTolerancePx() {
-        return dpToPx(8);
-    }
-
-    private int getVerticalViewportTop() {
-        return recyclerView.getPaddingTop();
-    }
-
-    private int getVerticalViewportBottom() {
-        int viewportBottom = recyclerView.getHeight() - recyclerView.getPaddingBottom();
-        return Math.max(getVerticalViewportTop(), viewportBottom);
-    }
-
-    private int findFirstProgressableVerticalPosition() {
-        for (int i = 0; i < verticalPages.size(); i++) {
-            if (isVerticalProgressablePosition(i)) {
-                return i;
-            }
-        }
-        return 0;
-    }
-
-    private int findLastProgressableVerticalPosition() {
-        for (int i = verticalPages.size() - 1; i >= 0; i--) {
-            if (isVerticalProgressablePosition(i)) {
-                return i;
-            }
-        }
-        return Math.max(0, verticalPages.size() - 1);
-    }
-
-    private long getTotalVerticalProgressUnits() {
-        long totalUnits = 0L;
-        for (int i = 0; i < verticalPages.size(); i++) {
-            if (isVerticalProgressablePosition(i)) {
-                totalUnits += verticalPages.get(i).verticalProgressUnits;
-            }
-        }
-        return totalUnits;
-    }
-
-    private long getVerticalProgressUnitsBeforePosition(int position) {
-        long totalUnits = 0L;
-        for (int i = 0; i < position; i++) {
-            if (isVerticalProgressablePosition(i)) {
-                totalUnits += verticalPages.get(i).verticalProgressUnits;
-            }
-        }
-        return totalUnits;
-    }
-
-    private double getMaxReachableVerticalProgressUnits() {
-        long totalProgressUnits = getTotalVerticalProgressUnits();
-        if (totalProgressUnits <= 0L) return 0d;
-
-        long totalContentHeight = getVerticalContentHeight();
-        int viewportHeight = getVerticalViewportHeight();
-        if (totalContentHeight <= viewportHeight) {
-            return totalProgressUnits;
-        }
-
-        long targetPhysicalOffset = totalContentHeight - viewportHeight;
-        long accumulatedUnits = 0L;
-
-        for (int i = 0; i < verticalPages.size(); i++) {
-            if (!isVerticalProgressablePosition(i)) continue;
-
-            int itemHeight = Math.max(1, getResolvedVerticalItemHeight(i));
-            ReaderPage page = verticalPages.get(i);
-            if (targetPhysicalOffset <= itemHeight) {
-                double fractionInsideItem = clamp01(targetPhysicalOffset / (double) itemHeight);
-                return accumulatedUnits + fractionInsideItem * page.verticalProgressUnits;
-            }
-
-            targetPhysicalOffset -= itemHeight;
-            accumulatedUnits += page.verticalProgressUnits;
-        }
-
-        return totalProgressUnits;
-    }
-
-    private int getResolvedVerticalItemHeight(int position) {
-        if (position < 0 || position >= verticalPages.size()) return 0;
-
-        int measured = verticalMeasuredHeights.get(position, -1);
-        if (measured > 0) return measured;
-
-        int estimated = verticalEstimatedHeights.get(position, -1);
-        if (estimated > 0) return estimated;
-
-        int recalculated = estimateVerticalItemHeight(verticalPages.get(position));
-        verticalEstimatedHeights.put(position, recalculated);
-        return recalculated;
-    }
-
-    private long getVerticalContentHeight() {
-        long totalHeight = 0L;
-        for (int i = 0; i < verticalPages.size(); i++) {
-            if (isVerticalProgressablePosition(i)) {
-                totalHeight += getResolvedVerticalItemHeight(i);
-            }
-        }
-        return totalHeight;
-    }
-
-    private long getVerticalOffsetBeforePosition(int position) {
-        long offset = 0L;
-        for (int i = 0; i < position; i++) {
-            if (isVerticalProgressablePosition(i)) {
-                offset += getResolvedVerticalItemHeight(i);
-            }
-        }
-        return offset;
-    }
-
-    private int getVerticalViewportHeight() {
-        return Math.max(0, getVerticalViewportBottom() - getVerticalViewportTop());
+        verticalProgressCalculator.addItem(verticalPages.size() - 1, pageKind, content, countsTowardVerticalProgress);
     }
 
     private void recordMeasuredVerticalItemHeight(int position, int height) {
-        if (!isVerticalProgressablePosition(position) || height <= 0) return;
-
-        int previousHeight = verticalMeasuredHeights.get(position, -1);
-        if (previousHeight == height) return;
-
-        verticalMeasuredHeights.put(position, height);
+        verticalProgressCalculator.recordMeasuredHeight(position, height);
 
         if (recyclerView.getVisibility() == View.VISIBLE) {
             recyclerView.post(() -> {
                 RecyclerView.LayoutManager layoutManager = recyclerView.getLayoutManager();
                 if (layoutManager instanceof LinearLayoutManager) {
-                    updateVerticalReadingProgress(calculateVerticalReadingProgress((LinearLayoutManager) layoutManager));
+                    updateVerticalReadingProgress(verticalProgressCalculator.calculate((LinearLayoutManager) layoutManager, currentProgress));
                 }
             });
         }
-    }
-
-    private double calculateVerticalReadingProgress(@NonNull LinearLayoutManager layoutManager) {
-        if (verticalPages.isEmpty()) return 0d;
-
-        long totalProgressUnits = getTotalVerticalProgressUnits();
-        if (totalProgressUnits <= 0L) return 0d;
-        double maxReachableProgressUnits = getMaxReachableVerticalProgressUnits();
-        if (maxReachableProgressUnits <= 0d) return 0d;
-
-        int firstPos = layoutManager.findFirstVisibleItemPosition();
-        int lastPos = layoutManager.findLastVisibleItemPosition();
-        if (firstPos == RecyclerView.NO_POSITION || lastPos == RecyclerView.NO_POSITION) {
-            return currentProgress;
-        }
-
-        int viewportTop = getVerticalViewportTop();
-        int edgeTolerancePx = getVerticalProgressEdgeTolerancePx();
-        int firstProgressablePosition = findFirstProgressableVerticalPosition();
-
-        View firstProgressableView = layoutManager.findViewByPosition(firstProgressablePosition);
-        if (firstProgressableView != null && firstProgressableView.getTop() >= viewportTop - edgeTolerancePx) {
-            return 0d;
-        }
-
-        for (int position = firstPos; position <= lastPos; position++) {
-            if (!isVerticalProgressablePosition(position)) continue;
-
-            View child = layoutManager.findViewByPosition(position);
-            if (child == null) continue;
-            if (child.getBottom() <= viewportTop) continue;
-
-            ReaderPage page = verticalPages.get(position);
-            double fractionInsideItem = clamp01((viewportTop - child.getTop()) / (double) Math.max(1, child.getHeight()));
-            long unitsBefore = getVerticalProgressUnitsBeforePosition(position);
-            double currentUnits = unitsBefore + fractionInsideItem * page.verticalProgressUnits;
-            if (currentUnits <= page.verticalProgressUnits * (edgeTolerancePx / (double) Math.max(1, child.getHeight()))) {
-                return 0d;
-            }
-            if (maxReachableProgressUnits - currentUnits <= page.verticalProgressUnits * (edgeTolerancePx / (double) Math.max(1, child.getHeight()))) {
-                return 1d;
-            }
-            return clamp01(currentUnits / maxReachableProgressUnits);
-        }
-
-        if (firstPos <= firstProgressablePosition) {
-            return 0d;
-        }
-        return currentProgress;
-    }
-
-    private int findVerticalPositionForProgress(double progress01) {
-        if (verticalPages.isEmpty()) return 0;
-
-        double maxReachableProgressUnits = getMaxReachableVerticalProgressUnits();
-        if (maxReachableProgressUnits <= 0d) return findFirstProgressableVerticalPosition();
-        double clampedProgress = clamp01(progress01);
-        double targetProgressUnits = clampedProgress * maxReachableProgressUnits;
-
-        long accumulatedUnits = 0L;
-        int lastProgressPosition = findLastProgressableVerticalPosition();
-        for (int i = 0; i < verticalPages.size(); i++) {
-            if (!isVerticalProgressablePosition(i)) continue;
-
-            long itemUnits = verticalPages.get(i).verticalProgressUnits;
-            if (targetProgressUnits < accumulatedUnits + itemUnits || i == lastProgressPosition) {
-                return i;
-            }
-            accumulatedUnits += itemUnits;
-        }
-
-        return lastProgressPosition;
     }
 
     private void scrollVerticalToProgress(double progress01) {
@@ -1337,32 +1057,20 @@ public class ReaderActivity extends AppCompatActivity {
         }
 
         double clampedProgress = clamp01(progress01);
-        double maxReachableProgressUnits = getMaxReachableVerticalProgressUnits();
-        if (maxReachableProgressUnits <= 0d) {
-            updateVerticalReadingProgress(clampedProgress);
-            return;
-        }
-
-        int targetPosition = findVerticalPositionForProgress(clampedProgress);
-        long progressUnitsBefore = getVerticalProgressUnitsBeforePosition(targetPosition);
-        ReaderPage targetPage = verticalPages.get(targetPosition);
-        double targetProgressUnits = clampedProgress * maxReachableProgressUnits;
-        double fractionInsideItem = targetPage.verticalProgressUnits > 0L
-                ? (targetProgressUnits - progressUnitsBefore) / (double) targetPage.verticalProgressUnits
-                : 0d;
-        int offsetInsideItem = (int) Math.round(clamp01(fractionInsideItem) * getResolvedVerticalItemHeight(targetPosition));
+        VerticalReadingProgressCalculator.ScrollTarget target = verticalProgressCalculator.getScrollTarget(clampedProgress);
 
         recyclerView.post(() -> {
             RecyclerView.LayoutManager baseLayoutManager = recyclerView.getLayoutManager();
             if (!(baseLayoutManager instanceof LinearLayoutManager)) {
-                recyclerView.scrollToPosition(targetPosition);
+                recyclerView.scrollToPosition(target.position);
                 updateVerticalReadingProgress(clampedProgress);
                 return;
             }
 
             LinearLayoutManager layoutManager = (LinearLayoutManager) baseLayoutManager;
-            layoutManager.scrollToPositionWithOffset(targetPosition, getVerticalViewportTop() - offsetInsideItem);
-            recyclerView.post(() -> updateVerticalReadingProgress(calculateVerticalReadingProgress(layoutManager)));
+            layoutManager.scrollToPositionWithOffset(target.position, target.offset);
+            recyclerView.post(() -> updateVerticalReadingProgress(
+                    verticalProgressCalculator.calculate(layoutManager, currentProgress)));
         });
     }
 
@@ -1409,8 +1117,8 @@ public class ReaderActivity extends AppCompatActivity {
         verticalPages.clear();
         paragraphStartOffsets.clear();
         chapterVerticalIndices.clear();
-        verticalEstimatedHeights.clear();
-        verticalMeasuredHeights.clear();
+        verticalProgressCalculator.setTextConfig(currentFontSize, UserPreferences.getLineSpacing(this));
+        verticalProgressCalculator.clear();
         
         if (fullChapterContent.equals("加载中...")) {
             addVerticalPage(ReaderPage.TYPE_LOADING, null, currentTopicId, false);
